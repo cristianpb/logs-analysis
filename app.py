@@ -113,6 +113,23 @@ if not df.empty:
     # --- Sidebar filters (populated from cached data) ---
     st.sidebar.header("Filters")
 
+    tz = df["Timestamp"].dt.tz
+    date_min = df["Timestamp"].min().date()
+    date_max = df["Timestamp"].max().date()
+    sel_dates = st.sidebar.date_input(
+        "Date range",
+        value=(date_min, date_max),
+        min_value=date_min,
+        max_value=date_max,
+    )
+    # date_input returns a single date while the user is picking the second bound
+    if isinstance(sel_dates, (list, tuple)) and len(sel_dates) == 2:
+        start_dt = pd.Timestamp(sel_dates[0], tz=tz)
+        end_dt = pd.Timestamp(sel_dates[1], tz=tz) + pd.Timedelta("1D") - pd.Timedelta("1s")
+    else:
+        start_dt = pd.Timestamp(sel_dates[0], tz=tz)
+        end_dt = start_dt + pd.Timedelta("1D") - pd.Timedelta("1s")
+
     all_statuses = sorted(df["status"].astype(str).unique().tolist())
     sel_statuses = st.sidebar.multiselect("Status code", all_statuses, default=all_statuses)
 
@@ -123,7 +140,8 @@ if not df.empty:
     sel_routers = st.sidebar.multiselect("Router name", all_routers, default=all_routers)
 
     mask = (
-        df["status"].astype(str).isin(sel_statuses)
+        df["Timestamp"].between(start_dt, end_dt)
+        & df["status"].astype(str).isin(sel_statuses)
         & df["Country"].isin(sel_countries)
         & df["RouterName"].isin(sel_routers)
     )
@@ -136,17 +154,27 @@ if not df.empty:
 
     st.markdown("---")
 
-    st.subheader("⏱️ Requests per Minute by Status Code")
+    time_range = df["Timestamp"].max() - df["Timestamp"].min()
+    if time_range <= pd.Timedelta("10min"):
+        freq, freq_label = "10s", "10 seconds"
+    elif time_range <= pd.Timedelta("6h"):
+        freq, freq_label = "1min", "minute"
+    elif time_range <= pd.Timedelta("7D"):
+        freq, freq_label = "1h", "hour"
+    else:
+        freq, freq_label = "1D", "day"
+
+    st.subheader(f"⏱️ Requests per {freq_label} by Status Code")
     df_rpm = (
         df.set_index("Timestamp")
-        .groupby([pd.Grouper(freq="1min"), "status"])
+        .groupby([pd.Grouper(freq=freq), "status"])
         .size()
         .reset_index(name="Request Count")
     )
     df_rpm["status"] = df_rpm["status"].astype(str)
     fig_rpm = px.bar(
         df_rpm, x="Timestamp", y="Request Count", color="status", barmode="stack",
-        title="Requests per Minute (stacked by Status Code)",
+        title=f"Requests per {freq_label} (stacked by Status Code)",
     )
     st.plotly_chart(fig_rpm, use_container_width=True)
 

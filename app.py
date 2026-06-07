@@ -169,7 +169,28 @@ with st.spinner("Loading data on start..."):
         st.plotly_chart(fig_size, use_container_width=True)
 
         st.markdown("---")
-        
+
+        # --- Requests per Minute by Status Code ---
+        st.subheader("⏱️ Requests per Minute by Status Code")
+        df_rpm = (
+            df.set_index("Timestamp")
+            .groupby([pd.Grouper(freq="1min"), "status"])
+            .size()
+            .reset_index(name="Request Count")
+        )
+        df_rpm["status"] = df_rpm["status"].astype(str)
+        fig_rpm = px.bar(
+            df_rpm,
+            x="Timestamp",
+            y="Request Count",
+            color="status",
+            barmode="stack",
+            title="Requests per Minute (stacked by Status Code)",
+        )
+        st.plotly_chart(fig_rpm, use_container_width=True)
+
+        st.markdown("---")
+
         # --- Time Series & Data Table ---
         st.subheader("📈 Transfer Size Over Time")
         df_sorted = (

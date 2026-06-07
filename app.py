@@ -7,6 +7,7 @@ import plotly.express as px
 
 ES_HOST = os.environ.get("ES_URL")
 ES_INDEX = "logstash-all"
+BATCH_SIZE = 1000
 CACHE_FILE = os.path.join(os.path.dirname(__file__), "logs_cache.parquet")
 REFRESH_INTERVAL = 30
 
@@ -86,22 +87,13 @@ def fetch_logs(host: str, index: str, batch_size: int, since: pd.Timestamp | Non
         return pd.DataFrame()
 
 
-# --- Sidebar ---
-st.sidebar.header("Elasticsearch Connection")
-batch_size = st.sidebar.slider("Batch size (per refresh)", 100, 10000, 1000)
-
-if st.sidebar.button("Clear local cache"):
-    if os.path.exists(CACHE_FILE):
-        os.remove(CACHE_FILE)
-    st.rerun()
-
 # --- Load cache + fetch incremental data ---
 cached_df = load_cache()
 since = cached_df["Timestamp"].max() if not cached_df.empty else None
 
 fetch_status = st.empty()
 with st.spinner("Fetching new logs from Elasticsearch…"):
-    new_df = fetch_logs(ES_HOST, ES_INDEX, batch_size, since)
+    new_df = fetch_logs(ES_HOST, ES_INDEX, BATCH_SIZE, since)
 
 if not new_df.empty:
     df = pd.concat([cached_df, new_df], ignore_index=True) if not cached_df.empty else new_df
@@ -116,30 +108,31 @@ else:
 
 # --- Dashboard ---
 if not df.empty:
+    df["Timestamp"] = df["Timestamp"].dt.tz_convert("Europe/Paris")
+
+    # --- Sidebar filters (populated from cached data) ---
+    st.sidebar.header("Filters")
+
+    all_statuses = sorted(df["status"].astype(str).unique().tolist())
+    sel_statuses = st.sidebar.multiselect("Status code", all_statuses, default=all_statuses)
+
+    all_countries = sorted(df["Country"].dropna().unique().tolist())
+    sel_countries = st.sidebar.multiselect("Country", all_countries, default=all_countries)
+
+    all_routers = sorted(df["RouterName"].dropna().unique().tolist())
+    sel_routers = st.sidebar.multiselect("Router name", all_routers, default=all_routers)
+
+    mask = (
+        df["status"].astype(str).isin(sel_statuses)
+        & df["Country"].isin(sel_countries)
+        & df["RouterName"].isin(sel_routers)
+    )
+    df = df[mask]
+
     col1, col2, col3 = st.columns(3)
     col1.metric("Total Requests", len(df))
     col2.metric("Total Data Transferred", f"{df['Size (Bytes)'].sum() / (1024 * 1024):.2f} MB")
     col3.metric("Unique Countries", df["Country"].nunique())
-
-    st.markdown("---")
-
-    st.subheader("🌍 Requests by Country")
-    country_counts = df.groupby(["Country", "status"])["Size (Bytes)"].sum().reset_index()
-    fig_country = px.scatter(
-        country_counts, x="Country", y="status", size="Size (Bytes)",
-        title="Top Countries by Request Volume", color_continuous_scale="Viridis",
-    )
-    st.plotly_chart(fig_country, use_container_width=True)
-
-    fig_geo = px.scatter_geo(df, lat="lat", lon="long", hover_name="Country")
-    st.plotly_chart(fig_geo, use_container_width=True)
-
-    st.subheader("📦 Request Size Distribution")
-    fig_size = px.violin(
-        df, y="Size (Bytes)", x="RouterName", color="Country",
-        title="Distribution of Request Sizes (Bytes)",
-    )
-    st.plotly_chart(fig_size, use_container_width=True)
 
     st.markdown("---")
 
@@ -163,10 +156,31 @@ if not df.empty:
     df_sorted = df.sort_values("Timestamp")
     fig_time = px.scatter(
         df_sorted, x="Timestamp", y="RouterName", size="Size (Bytes)", color="Country",
-        hover_data=["Method", "Path", "Host", "IP", "lat", "long"],
+        hover_data=["Method", "status", "Path", "Host", "IP", "lat", "long"],
         title="Request Size over Time (Colored by Country)",
     )
     st.plotly_chart(fig_time, use_container_width=True)
+
+
+    st.subheader("📦 Request Size Distribution")
+    fig_size = px.violin(
+        df, y="Size (Bytes)", x="RouterName", color="Country",
+        title="Distribution of Request Sizes (Bytes)",
+    )
+    st.plotly_chart(fig_size, use_container_width=True)
+
+    st.markdown("---")
+
+    st.subheader("🌍 Requests by Country")
+    country_counts = df.groupby(["Country", "status"])["Size (Bytes)"].sum().reset_index()
+    fig_country = px.scatter(
+        country_counts, x="Country", y="status", size="Size (Bytes)",
+        title="Top Countries by Request Volume", color_continuous_scale="Viridis",
+    )
+    st.plotly_chart(fig_country, use_container_width=True)
+
+    fig_geo = px.scatter_geo(df, lat="lat", lon="long", hover_name="Country")
+    st.plotly_chart(fig_geo, use_container_width=True)
 
     with st.expander("View Raw Data"):
         st.dataframe(df)

@@ -111,12 +111,11 @@ def fetch_traefik_logs(host, user, password, index, size, country_field, size_fi
         return pd.DataFrame()
 
 # --- Main Dashboard Logic ---
-if st.sidebar.button("Fetch Data"):
-    with st.spinner("Querying Elasticsearch via REST API..."):
-        df = fetch_traefik_logs(
-            es_host, es_user, es_pass, es_index, num_docs, 
-            COUNTRY_FIELD, SIZE_FIELD, TIME_FIELD
-        )
+# Automatically fetch data when the application starts
+with st.spinner("Loading data on start..."):
+    df = fetch_traefik_logs(es_host, es_user, es_pass, es_index, num_docs,
+        COUNTRY_FIELD, SIZE_FIELD, TIME_FIELD
+    )
 
     if not df.empty:
         st.success(f"Successfully loaded {len(df)} logs!")
@@ -195,5 +194,3 @@ if st.sidebar.button("Fetch Data"):
 
     else:
         st.warning("No data found. Ensure your index pattern, field names, and authentication are correct.")
-else:
-    st.info("👈 Please configure your Elasticsearch connection in the sidebar and click 'Fetch Data'.")

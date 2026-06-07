@@ -1,217 +1,180 @@
 import os
+import time
 import streamlit as st
 import requests
-#from requests.auth import HTTPBasicAuth
 import pandas as pd
 import plotly.express as px
 
-# --- Sidebar configuration for Elasticsearch ---
-st.sidebar.header("Elasticsearch Connection")
-es_host = os.environ.get("ES_URL")
-es_user = None
-es_pass = None
-es_index = "logstash-all"
-num_docs = st.sidebar.slider("Number of logs to fetch", 100, 10000, 1000)
+ES_HOST = os.environ.get("ES_URL")
+ES_INDEX = "logstash-all"
+CACHE_FILE = os.path.join(os.path.dirname(__file__), "logs_cache.parquet")
+REFRESH_INTERVAL = 30
 
-# The fields to extract. Adjust these based on your specific Traefik mapping!
 COUNTRY_FIELD = "country"
 SIZE_FIELD = "DownstreamContentSize"
 TIME_FIELD = "@timestamp"
 
-@st.cache_data(ttl=60)
-def fetch_traefik_logs(host, user, password, index, size, country_field, size_field, time_field):
-    # Construct the REST API endpoint URL
+_SOURCE_FIELDS = [
+    TIME_FIELD, COUNTRY_FIELD, SIZE_FIELD,
+    "ClientHost", "RequestMethod", "RequestPath", "RequestHost",
+    "ClientAddr", "latitude", "longitude", "RouterName", "DownstreamStatus",
+]
+
+
+def load_cache() -> pd.DataFrame:
+    if os.path.exists(CACHE_FILE):
+        return pd.read_parquet(CACHE_FILE)
+    return pd.DataFrame()
+
+
+def save_cache(df: pd.DataFrame):
+    df.to_parquet(CACHE_FILE, index=False)
+
+
+def fetch_logs(host: str, index: str, batch_size: int, since: pd.Timestamp | None) -> pd.DataFrame:
     url = f"{host.rstrip('/')}/{index}/_search"
-    
-    # Elasticsearch JSON query payload
-    query_payload = {
-        "size": size,
-        "sort": [{time_field: {"order": "desc"}}],
-        "_source": [
-            time_field,
-            country_field,
-            size_field,
-            "ClientHost",
-            "RequestMethod",
-            "RequestPath",
-            "RequestHost",
-            "ClientAddr",
-            "latitude",
-            "longitude",
-            "RouterName",
-            "DownstreamStatus"
-        ],
-        "query": {
-            "bool": {
-                "must": [
-                    {"exists": {"field": country_field}},
-                    {"exists": {"field": size_field}},
-                ]
-            }
-        },
+
+    must_clauses = [
+        {"exists": {"field": COUNTRY_FIELD}},
+        {"exists": {"field": SIZE_FIELD}},
+    ]
+    if since is not None:
+        must_clauses.append({"range": {TIME_FIELD: {"gt": since.isoformat()}}})
+
+    payload = {
+        "size": batch_size,
+        "sort": [{TIME_FIELD: {"order": "asc"}}],
+        "_source": _SOURCE_FIELDS,
+        "query": {"bool": {"must": must_clauses}},
     }
 
-    headers = {"Content-Type": "application/json"}
-    #auth = HTTPBasicAuth(user, password) if user and password else None
-
     try:
-        # Make the POST request to the Elasticsearch REST API
-        # Note: Set verify=False if you are using self-signed SSL certificates (https)
-        response = requests.post(
-            url, 
-            json=query_payload, 
-            headers=headers, 
-            #auth=auth, 
-            timeout=15
-        )
-        
-        # Raise an exception for HTTP errors (401 Unauthorized, 404 Not Found, etc.)
-        response.raise_for_status()
-        
-        # Parse the JSON response
-        es_data = response.json()
-        hits = es_data.get('hits', {}).get('hits', [])
-        
-        # Flatten the nested JSON structure into a Pandas DataFrame
-        data = []
+        r = requests.post(url, json=payload, headers={"Content-Type": "application/json"}, timeout=15)
+        r.raise_for_status()
+        hits = r.json().get("hits", {}).get("hits", [])
+
+        rows = []
         for hit in hits:
-            source = hit['_source']
-            
-            # Handle potentially nested geoip fields gracefully
-            country = source
-            for key in country_field.split('.'):
-                if isinstance(country, dict):
-                    country = country.get(key, "Unknown")
-            
-            data.append({
-                "Timestamp": source.get(time_field),
+            src = hit["_source"]
+            country = src
+            for key in COUNTRY_FIELD.split("."):
+                country = country.get(key, "Unknown") if isinstance(country, dict) else country
+            rows.append({
+                "Timestamp": src.get(TIME_FIELD),
                 "Country": country,
-                "Size (Bytes)": float(source.get(size_field, 0)),
-                "Method": source.get("RequestMethod", "UNKNOWN"),
-                "Path": source.get("RequestPath", "/"),
-                "Host": source.get("RequestHost", ""),
-                "RouterName": source.get("RouterName", ""),
-                "IP": source.get("ClientAddr", ""),
-                "lat": source.get("latitude", ""),
-                "long": source.get("longitude", ""),
-                "status": source.get("DownstreamStatus", "")
+                "Size (Bytes)": float(src.get(SIZE_FIELD, 0)),
+                "Method": src.get("RequestMethod", "UNKNOWN"),
+                "Path": src.get("RequestPath", "/"),
+                "Host": src.get("RequestHost", ""),
+                "RouterName": src.get("RouterName", ""),
+                "IP": src.get("ClientAddr", ""),
+                "lat": src.get("latitude", ""),
+                "long": src.get("longitude", ""),
+                "status": src.get("DownstreamStatus", ""),
             })
-            
-        df = pd.DataFrame(data)
+
+        df = pd.DataFrame(rows)
         if not df.empty:
-            df['Timestamp'] = pd.to_datetime(df['Timestamp'])
-            
+            df["Timestamp"] = pd.to_datetime(df["Timestamp"], utc=True)
         return df
-    
+
     except requests.exceptions.RequestException as e:
-        st.error(f"HTTP Request failed: {e}")
+        st.error(f"HTTP request failed: {e}")
         return pd.DataFrame()
     except Exception as e:
-        st.error(f"Error parsing data: {e}")
+        st.error(f"Error parsing response: {e}")
         return pd.DataFrame()
 
-# --- Main Dashboard Logic ---
-# Automatically fetch data when the application starts
-with st.spinner("Loading data on start..."):
-    df = fetch_traefik_logs(es_host, es_user, es_pass, es_index, num_docs,
-        COUNTRY_FIELD, SIZE_FIELD, TIME_FIELD
+
+# --- Sidebar ---
+st.sidebar.header("Elasticsearch Connection")
+batch_size = st.sidebar.slider("Batch size (per refresh)", 100, 10000, 1000)
+
+if st.sidebar.button("Clear local cache"):
+    if os.path.exists(CACHE_FILE):
+        os.remove(CACHE_FILE)
+    st.rerun()
+
+# --- Load cache + fetch incremental data ---
+cached_df = load_cache()
+since = cached_df["Timestamp"].max() if not cached_df.empty else None
+
+fetch_status = st.empty()
+with st.spinner("Fetching new logs from Elasticsearch…"):
+    new_df = fetch_logs(ES_HOST, ES_INDEX, batch_size, since)
+
+if not new_df.empty:
+    df = pd.concat([cached_df, new_df], ignore_index=True) if not cached_df.empty else new_df
+    save_cache(df)
+    fetch_status.success(f"Fetched **{len(new_df)}** new logs — total cached: **{len(df)}**")
+elif not cached_df.empty:
+    df = cached_df
+    fetch_status.info(f"No new logs since {since}. Showing **{len(df)}** cached records.")
+else:
+    df = pd.DataFrame()
+    fetch_status.warning("No data found. Check your index pattern and field names.")
+
+# --- Dashboard ---
+if not df.empty:
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Total Requests", len(df))
+    col2.metric("Total Data Transferred", f"{df['Size (Bytes)'].sum() / (1024 * 1024):.2f} MB")
+    col3.metric("Unique Countries", df["Country"].nunique())
+
+    st.markdown("---")
+
+    st.subheader("🌍 Requests by Country")
+    country_counts = df.groupby(["Country", "status"])["Size (Bytes)"].sum().reset_index()
+    fig_country = px.scatter(
+        country_counts, x="Country", y="status", size="Size (Bytes)",
+        title="Top Countries by Request Volume", color_continuous_scale="Viridis",
     )
+    st.plotly_chart(fig_country, use_container_width=True)
 
-    if not df.empty:
-        st.success(f"Successfully loaded {len(df)} logs!")
-        
-        # --- Top KPIs ---
-        col1, col2, col3 = st.columns(3)
-        col1.metric("Total Requests Displayed", len(df))
-        col2.metric("Total Data Transferred", f"{df['Size (Bytes)'].sum() / (1024*1024):.2f} MB")
-        col3.metric("Unique Countries", df['Country'].nunique())
-        
-        st.markdown("---")
+    fig_geo = px.scatter_geo(df, lat="lat", lon="long", hover_name="Country")
+    st.plotly_chart(fig_geo, use_container_width=True)
 
-        # --- Interactive Plots ---
-        #plot_col1, plot_col2 = st.columns(2)
+    st.subheader("📦 Request Size Distribution")
+    fig_size = px.violin(
+        df, y="Size (Bytes)", x="RouterName", color="Country",
+        title="Distribution of Request Sizes (Bytes)",
+    )
+    st.plotly_chart(fig_size, use_container_width=True)
 
-        #with plot_col1:
-        st.subheader("🌍 Requests by Country")
-        country_counts = df.groupby(['Country', 'status']).agg({'Size (Bytes)': sum}).reset_index()
-        #country_counts.columns = ['Country', 'Request Count']
-        
-        fig_country = px.scatter(
-            country_counts,
-            x='Country', 
-            y='status',
-            size="Size (Bytes)",
-            #color='Request Count',
-            title="Top 15 Countries by Request Volume",
-            color_continuous_scale="Viridis"
-        )
-        st.plotly_chart(fig_country, use_container_width=True)
+    st.markdown("---")
 
-        geo_map = px.scatter_geo(df,
-                            lat='lat',
-                            lon='long',
-                            hover_name="Country"
-                                 )
+    st.subheader("⏱️ Requests per Minute by Status Code")
+    df_rpm = (
+        df.set_index("Timestamp")
+        .groupby([pd.Grouper(freq="1min"), "status"])
+        .size()
+        .reset_index(name="Request Count")
+    )
+    df_rpm["status"] = df_rpm["status"].astype(str)
+    fig_rpm = px.bar(
+        df_rpm, x="Timestamp", y="Request Count", color="status", barmode="stack",
+        title="Requests per Minute (stacked by Status Code)",
+    )
+    st.plotly_chart(fig_rpm, use_container_width=True)
 
-        st.plotly_chart(geo_map, use_container_width=True)
+    st.markdown("---")
 
-        #with plot_col2:
-        st.subheader("📦 Request Size Distribution")
-        fig_size = px.violin(
-            df, 
-            y='Size (Bytes)', 
-            x='RouterName', 
-            color='Country', 
-            #nbins=50,
-            title="Distribution of Request Sizes (Bytes)",
-            #color_discrete_sequence=['#ff7f0e']
-        )
-        st.plotly_chart(fig_size, use_container_width=True)
+    st.subheader("📈 Transfer Size Over Time")
+    df_sorted = df.sort_values("Timestamp")
+    fig_time = px.scatter(
+        df_sorted, x="Timestamp", y="RouterName", size="Size (Bytes)", color="Country",
+        hover_data=["Method", "Path", "Host", "IP", "lat", "long"],
+        title="Request Size over Time (Colored by Country)",
+    )
+    st.plotly_chart(fig_time, use_container_width=True)
 
-        st.markdown("---")
+    with st.expander("View Raw Data"):
+        st.dataframe(df)
 
-        # --- Requests per Minute by Status Code ---
-        st.subheader("⏱️ Requests per Minute by Status Code")
-        df_rpm = (
-            df.set_index("Timestamp")
-            .groupby([pd.Grouper(freq="1min"), "status"])
-            .size()
-            .reset_index(name="Request Count")
-        )
-        df_rpm["status"] = df_rpm["status"].astype(str)
-        fig_rpm = px.bar(
-            df_rpm,
-            x="Timestamp",
-            y="Request Count",
-            color="status",
-            barmode="stack",
-            title="Requests per Minute (stacked by Status Code)",
-        )
-        st.plotly_chart(fig_rpm, use_container_width=True)
-
-        st.markdown("---")
-
-        # --- Time Series & Data Table ---
-        st.subheader("📈 Transfer Size Over Time")
-        df_sorted = (
-                df
-                #.groupby(pd.Grouper(key="Timestamp", freq="m"))
-                #.size()kk
-                .sort_values("Timestamp")
-        )
-        fig_time = px.scatter(
-            df_sorted, 
-            x='Timestamp', 
-            y='RouterName', 
-            size='Size (Bytes)', 
-            color='Country',
-            hover_data=['Method', 'Path', "Host", "IP", "lat", "long"],
-            title="Request Size over Time (Colored by Country)"
-        )
-        st.plotly_chart(fig_time, use_container_width=True)
-
-        with st.expander("View Raw Data"):
-            st.dataframe(df)
-
-    else:
-        st.warning("No data found. Ensure your index pattern, field names, and authentication are correct.")
+# --- Auto-refresh countdown ---
+countdown = st.empty()
+for remaining in range(REFRESH_INTERVAL, 0, -1):
+    countdown.caption(f"Next refresh in {remaining}s")
+    time.sleep(1)
+countdown.empty()
+st.rerun()

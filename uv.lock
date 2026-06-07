@@ -214,6 +214,7 @@ dependencies = [
     { name = "elasticsearch" },
     { name = "pandas" },
     { name = "plotly" },
+    { name = "pyarrow" },
     { name = "streamlit" },
 ]
 
@@ -222,6 +223,7 @@ requires-dist = [
     { name = "elasticsearch", specifier = "==7.14.0" },
     { name = "pandas", specifier = ">=2.3.3" },
     { name = "plotly", specifier = ">=6.6.0" },
+    { name = "pyarrow", specifier = ">=23.0.1" },
     { name = "streamlit", specifier = ">=1.55.0" },
 ]
 
